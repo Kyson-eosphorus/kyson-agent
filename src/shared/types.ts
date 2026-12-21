@@ -1,4 +1,8 @@
+import type { ContextWindowMetrics, UsageProtocolFormat } from './analyticsTypes'
+
 export type UIMode = 'split-web' | 'native-chat'
+
+export type ThemePalette = 'obsidian-dark' | 'basalt-dark' | 'crystal-light' | 'folio-light'
 
 export type ProviderKind = 'mock' | 'web-relay' | 'openai-api'
 
@@ -15,6 +19,42 @@ export type RunStatus =
 
 export type RiskLevel = 'read' | 'write' | 'command' | 'mcp'
 
+export type AttachmentKind = 'image' | 'skill' | 'text' | 'file'
+
+export interface ChatAttachment {
+  id: string
+  name: string
+  absPath: string
+  relPath?: string
+  kind: AttachmentKind
+  mimeType: string
+  size: number
+  previewDataUrl?: string
+  skillDir?: string
+}
+
+export interface ModelImagePart {
+  mimeType: string
+  dataUrl: string
+  label?: string
+}
+
+export interface ModelMessage {
+  role: 'system' | 'user' | 'assistant'
+  content: string
+  images?: ModelImagePart[]
+}
+
+export interface SkillInfo {
+  id: string
+  name: string
+  description: string
+  skillDir: string
+  skillFile: string
+  source: 'workspace' | 'parent' | 'custom'
+  enabled: boolean
+}
+
 export interface ProviderCapabilities {
   streaming: boolean
   nativeTools: boolean
@@ -26,6 +66,7 @@ export interface ProviderCapabilities {
 export type ModelEvent =
   | { type: 'text.delta'; delta: string }
   | { type: 'tool.complete'; call: ParsedToolCall }
+  | { type: 'usage'; format: UsageProtocolFormat; rawUsage: Record<string, unknown>; model?: string }
   | { type: 'done'; summary?: string; rawText?: string }
   | { type: 'error'; message: string; retryable?: boolean }
 
@@ -53,7 +94,7 @@ export interface ModelRequest {
   runId: string
   turn: number
   goal: string
-  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>
+  messages: ModelMessage[]
   tools: ToolSchema[]
   workspaceRoot: string
   isInitialTurn: boolean
@@ -135,6 +176,10 @@ export interface AppConfig {
   maxConsecutiveErrors: number
   commandTimeoutSec: number
   mcpServers: McpServerConfig[]
+  analyticsEstimateFallback?: boolean
+  themePalette?: ThemePalette
+  customSkillDirs?: string[]
+  disabledSkillIds?: string[]
 }
 
 export interface TimelineEntry {
@@ -152,6 +197,7 @@ export interface ChatMessage {
   role: 'user' | 'assistant' | 'tool' | 'system'
   content: string
   timestamp: string
+  attachments?: ChatAttachment[]
   toolCalls?: ParsedToolCall[]
   toolResults?: ToolExecutionResult[]
 }
@@ -168,6 +214,7 @@ export interface RuntimeSnapshot {
   lastBootstrapPrompt: string
   lastFeedbackPrompt: string
   canRollback: boolean
+  contextWindow: ContextWindowMetrics
   errorMessage?: string
 }
 

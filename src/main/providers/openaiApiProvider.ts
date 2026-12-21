@@ -1,5 +1,6 @@
 import type { ModelEvent, ModelRequest, ProviderCapabilities } from '../../shared/types'
 import { parseModelOutput } from '../../shared/xmlProtocol'
+import { mergeSnapshot } from '../analytics/usage'
 import type { ProviderAdapter } from './provider'
 
 export interface OpenAIApiConfig {
@@ -38,19 +39,52 @@ export class OpenAIApiProvider implements ProviderAdapter {
     }
 
     const endpoint = `${cfg.baseUrl.replace(/\/+$/, '')}/chat/completions`
-    const response = await fetch(endpoint, {
+    const modelName = cfg.model || 'gpt-4o'
+    const formattedMessages = request.messages.map((m) => {
+      if (m.images && m.images.length > 0) {
+        return {
+          role: m.role,
+          content: [
+            { type: 'text', text: m.content },
+            ...m.images.map((img) => ({
+              type: 'image_url',
+              image_url: { url: img.dataUrl }
+            }))
+          ]
+        }
+      }
+      return { role: m.role, content: m.content }
+    })
+    const basePayload = {
+      model: modelName,
+      stream: true,
+      messages: formattedMessages
+    }
+
+    let response = await fetch(endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${cfg.apiKey}`
       },
       body: JSON.stringify({
-        model: cfg.model || 'gpt-4o',
-        stream: true,
-        messages: request.messages
+        ...basePayload,
+        stream_options: { include_usage: true }
       }),
       signal
     })
+
+    if (response.status === 400) {
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${cfg.apiKey}`
+        },
+        body: JSON.stringify(basePayload),
+        signal
+      })
+    }
 
     if (!response.ok || !response.body) {
       const errBody = await response.text().catch(() => '')
@@ -66,6 +100,8 @@ export class OpenAIApiProvider implements ProviderAdapter {
     const decoder = new TextDecoder('utf-8')
     let buffer = ''
     let fullText = ''
+    let mergedUsage: Record<string, unknown> = {}
+    let responseModel = modelName
 
     while (true) {
       if (signal.aborted) return
@@ -82,7 +118,15 @@ export class OpenAIApiProvider implements ProviderAdapter {
         if (data === '[DONE]') continue
         try {
           const json = JSON.parse(data) as {
+            model?: string
+            usage?: Record<string, unknown>
             choices?: Array<{ delta?: { content?: string } }>
+          }
+          if (typeof json.model === 'string' && json.model) {
+            responseModel = json.model
+          }
+          if (json.usage && typeof json.usage === 'object') {
+            mergedUsage = mergeSnapshot(mergedUsage, json.usage)
           }
           const delta = json.choices?.[0]?.delta?.content
           if (delta) {
@@ -98,6 +142,14 @@ export class OpenAIApiProvider implements ProviderAdapter {
     const parsed = parseModelOutput(fullText, request.turn)
     for (const call of parsed.toolCalls) {
       yield { type: 'tool.complete', call }
+    }
+    if (Object.keys(mergedUsage).length > 0) {
+      yield {
+        type: 'usage',
+        format: 'openai-chat',
+        rawUsage: mergedUsage,
+        model: responseModel
+      }
     }
     yield { type: 'done', summary: parsed.doneSummary, rawText: fullText }
   }

@@ -3,7 +3,24 @@ import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 
-export const TerminalPane: React.FC<{ active: boolean }> = ({ active }) => {
+const DARK_TERM_THEME = {
+  background: '#09090b',
+  foreground: '#f2f2f5',
+  cursor: '#5b89d6',
+  selectionBackground: 'rgba(91, 137, 214, 0.28)'
+}
+
+const LIGHT_TERM_THEME = {
+  background: '#edf2f9',
+  foreground: '#0f172a',
+  cursor: '#2563eb',
+  selectionBackground: 'rgba(37, 99, 235, 0.22)'
+}
+
+export const TerminalPane: React.FC<{ active: boolean; isLight?: boolean }> = ({
+  active,
+  isLight = false
+}) => {
   const hostRef = useRef<HTMLDivElement | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
   const termRef = useRef<Terminal | null>(null)
@@ -15,11 +32,7 @@ export const TerminalPane: React.FC<{ active: boolean }> = ({ active }) => {
       cursorBlink: true,
       fontSize: 12,
       fontFamily: "'Cascadia Code', Consolas, monospace",
-      theme: {
-        background: '#080b10',
-        foreground: '#edf1f7',
-        cursor: '#10b981'
-      }
+      theme: isLight ? LIGHT_TERM_THEME : DARK_TERM_THEME
     })
     const fit = new FitAddon()
     term.loadAddon(fit)
@@ -60,6 +73,12 @@ export const TerminalPane: React.FC<{ active: boolean }> = ({ active }) => {
   }, [])
 
   useEffect(() => {
+    if (termRef.current) {
+      termRef.current.options.theme = isLight ? LIGHT_TERM_THEME : DARK_TERM_THEME
+    }
+  }, [isLight])
+
+  useEffect(() => {
     if (active && fitRef.current && termRef.current) {
       setTimeout(() => {
         try {
@@ -89,11 +108,12 @@ export const TerminalPane: React.FC<{ active: boolean }> = ({ active }) => {
         style={{
           flex: 1,
           minHeight: 260,
-          background: '#080b10',
-          border: '1px solid var(--border)',
-          borderRadius: 7,
-          padding: 6,
-          overflow: 'hidden'
+          background: 'var(--code-bg)',
+          border: '1px solid var(--border-subtle)',
+          borderRadius: 10,
+          padding: 8,
+          overflow: 'hidden',
+          boxShadow: 'var(--elevation-1)'
         }}
       />
     </div>

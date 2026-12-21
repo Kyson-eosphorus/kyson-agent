@@ -1,4 +1,10 @@
-import type { ParsedToolCall, SearchReplaceBlock, ToolExecutionResult, ToolSchema } from './types'
+import type {
+  ParsedToolCall,
+  SearchReplaceBlock,
+  SkillInfo,
+  ToolExecutionResult,
+  ToolSchema
+} from './types'
 
 export interface ParsedModelResult {
   plainText: string
@@ -37,6 +43,18 @@ export const BUILTIN_TOOL_SCHEMAS: ToolSchema[] = [
     description: '新建文件或全量覆盖小文件',
     parametersHint: '<path>src/newFile.ts</path>\n<content>完整文件内容</content>',
     risk: 'write'
+  },
+  {
+    name: 'workspace.read_image',
+    description: '读取工作区内的图片（PNG/JPG/WEBP/GIF），自动作为图片附件传给你的视觉能力查看',
+    parametersHint: '<path>source_pages/page_0013.png</path>',
+    risk: 'read'
+  },
+  {
+    name: 'skill.read',
+    description: '按需读取已启用 Skill 目录内的 SKILL.md 或配套模板/脚本文档',
+    parametersHint: '<name>scan2latex</name><file>SKILL.md</file>',
+    risk: 'read'
   },
   {
     name: 'command.run',
@@ -159,6 +177,11 @@ export function parseModelOutput(text: string, turn = 1): ParsedModelResult {
       const patchRaw = extractTag(body, 'patch') ?? body
       blocks = extractSearchReplaceBlocks(patchRaw)
       args.blocks = blocks
+    } else if (name === 'workspace.read_image') {
+      args.path = (extractTag(body, 'path') ?? '').trim()
+    } else if (name === 'skill.read') {
+      args.name = (extractTag(body, 'name') ?? '').trim()
+      args.file = (extractTag(body, 'file') ?? 'SKILL.md').trim() || 'SKILL.md'
     } else if (name === 'command.run') {
       args.command = (extractTag(body, 'command') ?? '').trim()
       args.cwd = (extractTag(body, 'cwd') ?? '.').trim()
@@ -203,7 +226,8 @@ export function parseModelOutput(text: string, turn = 1): ParsedModelResult {
 export function compileBootstrapPrompt(
   tools: ToolSchema[],
   workspaceRoot: string,
-  checkpointSummary?: string
+  checkpointSummary?: string,
+  enabledSkills?: SkillInfo[]
 ): string {
   const toolLines = tools
     .map((t) => `- ${t.name} [${t.risk}]: ${t.description}\n  示例参数: ${t.parametersHint}`)
@@ -213,15 +237,28 @@ export function compileBootstrapPrompt(
     ? `\n【上一会话接力上下文】\n${checkpointSummary}\n`
     : ''
 
+  const skillsSection =
+    enabledSkills && enabledSkills.length > 0
+      ? [
+          '',
+          '【已启用 Skills 技能清单（命中相关任务时，请先调用 skill.read 读取完整 SKILL.md 步骤）】',
+          ...enabledSkills.map(
+            (s) => `- ${s.name}: ${s.description || '无描述'} (skill_dir: ${s.skillDir})`
+          )
+        ].join('\n')
+      : ''
+
   return [
     '你是 Kyson Agent 的远端推理大脑。本地工作台负责在用户授权的 Workspace 内安全执行工具，并将真实结果通过 <kyson_tool_result> 返回给你。',
     `当前 Workspace 名称: ${workspaceRoot.replace(/\\/g, '/').split('/').filter(Boolean).pop() || 'workspace'}`,
     handoverSection,
     '【工具调用协议（必须严格遵守 XML 格式，不要把代码塞进 JSON）】',
     '1. 需要调用工具时，输出一个或多个 <kyson_tool_call name="工具名">...</kyson_tool_call> 块，然后立即结束本轮回复等待 <kyson_tool_result>。',
-    '2. 可把互不依赖的只读工具（list / read / search）放在同一轮批量输出，以节省对话轮次。',
+    '2. 可把互不依赖的只读工具（list / read / search / read_image / skill.read）放在同一轮批量输出，以节省对话轮次。',
     '3. 修改已有文件请优先使用 workspace.edit 的 SEARCH/REPLACE 块，不要全量重写大文件；SEARCH 内容必须与你刚 read 到的原文完全一致。',
-    '4. 严禁编造执行结果或未读文件内容。任务全部完成且已验证后，输出 <kyson_done>完成摘要与验证结果</kyson_done>。',
+    '4. 如需视觉查看工作区内的图片（如渲染页面、网格裁图、编译结果），调用 workspace.read_image，本地会自动将图片作为附件传给你。',
+    '5. 严禁编造执行结果或未读文件内容。任务全部完成且已验证后，输出 <kyson_done>完成摘要与验证结果</kyson_done>。',
+    skillsSection,
     '',
     '【当前可用工具】',
     toolLines

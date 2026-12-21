@@ -1,10 +1,16 @@
-import { contextBridge, ipcRenderer } from 'electron'
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import type {
+  AnalyticsOverview,
+  SessionDetailResult
+} from '../shared/analyticsTypes'
 import type {
   AppConfig,
+  ChatAttachment,
   McpServerConfig,
   McpServerStatus,
   RollbackReport,
   RuntimeSnapshot,
+  SkillInfo,
   TaskCheckpoint,
   WebRelayStatus,
   WorkspaceEntry
@@ -22,9 +28,32 @@ const kysonApi = {
   ): Promise<{ relPath: string; totalLines: number; content: string; sha256: string }> =>
     ipcRenderer.invoke('kyson:workspace:read', relPath),
 
+  getPathForFile: (file: File): string => webUtils.getPathForFile(file),
+
   getSnapshot: (): Promise<RuntimeSnapshot> => ipcRenderer.invoke('kyson:runtime:snapshot'),
-  startTask: (goal: string, checkpointSummary?: string): Promise<RuntimeSnapshot> =>
-    ipcRenderer.invoke('kyson:runtime:start', goal, checkpointSummary),
+  startTask: (
+    goal: string,
+    checkpointSummary?: string,
+    attachments?: ChatAttachment[]
+  ): Promise<RuntimeSnapshot> =>
+    ipcRenderer.invoke('kyson:runtime:start', goal, checkpointSummary, attachments),
+  pickAttachments: (): Promise<ChatAttachment[]> => ipcRenderer.invoke('kyson:attachments:pick'),
+  inspectAttachments: (absPaths: string[]): Promise<ChatAttachment[]> =>
+    ipcRenderer.invoke('kyson:attachments:inspect', absPaths),
+  relayUploadFiles: (
+    absPaths: string[]
+  ): Promise<{ attached: boolean; count: number; reason?: string }> =>
+    ipcRenderer.invoke('kyson:relay:uploadFiles', absPaths),
+
+  listSkills: (): Promise<SkillInfo[]> => ipcRenderer.invoke('kyson:skills:list'),
+  toggleSkill: (skillId: string): Promise<SkillInfo[]> =>
+    ipcRenderer.invoke('kyson:skills:toggle', skillId),
+  importSkill: (): Promise<SkillInfo[]> => ipcRenderer.invoke('kyson:skills:import'),
+  readSkill: (
+    skillName: string,
+    relFile?: string
+  ): Promise<{ skill: SkillInfo; relFile: string; content: string; absPath: string }> =>
+    ipcRenderer.invoke('kyson:skills:read', skillName, relFile),
   submitManualReply: (rawReply: string): Promise<RuntimeSnapshot> =>
     ipcRenderer.invoke('kyson:runtime:manualReply', rawReply),
   approveProposal: (approvalId: string): Promise<RuntimeSnapshot> =>
@@ -49,6 +78,24 @@ const kysonApi = {
   relayReload: (): Promise<void> => ipcRenderer.invoke('kyson:relay:reload'),
   relaySetBounds: (bounds: { x: number; y: number; width: number; height: number; visible: boolean }): void =>
     ipcRenderer.send('kyson:relay:bounds', bounds),
+
+  analyticsOverview: (params: {
+    days?: number
+    workspace?: string | null
+    demo?: boolean
+  }): Promise<AnalyticsOverview> => ipcRenderer.invoke('kyson:analytics:overview', params),
+  analyticsSessionDetail: (params: {
+    sessionId: string
+    demo?: boolean
+  }): Promise<SessionDetailResult> => ipcRenderer.invoke('kyson:analytics:sessionDetail', params),
+  analyticsExport: (params: {
+    days?: number
+    workspace?: string | null
+    format: 'json' | 'csv'
+    demo?: boolean
+  }): Promise<{ savedPath: string | null; content: string }> =>
+    ipcRenderer.invoke('kyson:analytics:export', params),
+  analyticsClear: (): Promise<boolean> => ipcRenderer.invoke('kyson:analytics:clear'),
 
   onSnapshot: (cb: (snap: RuntimeSnapshot) => void): (() => void) => {
     const listener = (_e: Electron.IpcRendererEvent, snap: RuntimeSnapshot): void => cb(snap)

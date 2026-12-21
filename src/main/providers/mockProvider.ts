@@ -4,7 +4,11 @@ import type { ModelEvent, ModelRequest, ProviderCapabilities } from '../../share
 import { parseModelOutput } from '../../shared/xmlProtocol'
 import type { ProviderAdapter } from './provider'
 
-async function* emitStreamedXml(xmlText: string, turn: number, signal: AbortSignal): AsyncGenerator<ModelEvent> {
+async function* emitStreamedXml(
+  xmlText: string,
+  request: ModelRequest,
+  signal: AbortSignal
+): AsyncGenerator<ModelEvent> {
   const chunkSize = 24
   for (let i = 0; i < xmlText.length; i += chunkSize) {
     if (signal.aborted) return
@@ -12,9 +16,24 @@ async function* emitStreamedXml(xmlText: string, turn: number, signal: AbortSign
     yield { type: 'text.delta', delta }
     await new Promise((r) => setTimeout(r, 8))
   }
-  const parsed = parseModelOutput(xmlText, turn)
+  const parsed = parseModelOutput(xmlText, request.turn)
   for (const call of parsed.toolCalls) {
     yield { type: 'tool.complete', call }
+  }
+  const inputChars = request.messages.reduce((acc, m) => acc + m.content.length, 0)
+  const inputTokens = Math.max(240, Math.round(inputChars / 2.6))
+  const outputTokens = Math.max(60, Math.round(xmlText.length / 2.6))
+  yield {
+    type: 'usage',
+    format: 'openai-responses',
+    model: 'mock-agent-v1',
+    rawUsage: {
+      input_tokens: inputTokens,
+      output_tokens: outputTokens,
+      total_tokens: inputTokens + outputTokens,
+      input_tokens_details: { cached_tokens: Math.floor(inputTokens * 0.3) },
+      output_tokens_details: { reasoning_tokens: Math.floor(outputTokens * 0.15) }
+    }
   }
   yield { type: 'done', summary: parsed.doneSummary, rawText: xmlText }
 }
@@ -44,7 +63,7 @@ export class MockProvider implements ProviderAdapter {
         '<path>.</path>',
         '</kyson_tool_call>'
       ].join('\n')
-      yield* emitStreamedXml(text, request.turn, signal)
+      yield* emitStreamedXml(text, request, signal)
       return
     }
 
@@ -65,7 +84,7 @@ export class MockProvider implements ProviderAdapter {
           '</content>',
           '</kyson_tool_call>'
         ].join('\n')
-        yield* emitStreamedXml(text, request.turn, signal)
+        yield* emitStreamedXml(text, request, signal)
         return
       }
 
@@ -77,7 +96,7 @@ export class MockProvider implements ProviderAdapter {
         '<limit>120</limit>',
         '</kyson_tool_call>'
       ].join('\n')
-      yield* emitStreamedXml(text, request.turn, signal)
+      yield* emitStreamedXml(text, request, signal)
       return
     }
 
@@ -107,7 +126,7 @@ export class MockProvider implements ProviderAdapter {
           '</patch>',
           '</kyson_tool_call>'
         ].join('\n')
-        yield* emitStreamedXml(text, request.turn, signal)
+        yield* emitStreamedXml(text, request, signal)
         return
       }
 
@@ -119,12 +138,12 @@ export class MockProvider implements ProviderAdapter {
           '<cwd>.</cwd>',
           '</kyson_tool_call>'
         ].join('\n')
-        yield* emitStreamedXml(text, request.turn, signal)
+        yield* emitStreamedXml(text, request, signal)
         return
       }
 
       const text = '<kyson_done>Mock 闭环演练完成：已完成工作区检查，未发现待修复的演示缺陷。</kyson_done>'
-      yield* emitStreamedXml(text, request.turn, signal)
+      yield* emitStreamedXml(text, request, signal)
       return
     }
 
@@ -136,12 +155,12 @@ export class MockProvider implements ProviderAdapter {
         '<cwd>.</cwd>',
         '</kyson_tool_call>'
       ].join('\n')
-      yield* emitStreamedXml(text, request.turn, signal)
+      yield* emitStreamedXml(text, request, signal)
       return
     }
 
     const doneText = '<kyson_done>Kyson Agent Mock 闭环验证完成：已完成读取、局部补丁 Diff 审批落盘、命令验证与日志记录。</kyson_done>'
-    yield* emitStreamedXml(doneText, request.turn, signal)
+    yield* emitStreamedXml(doneText, request, signal)
   }
 
   private safeListFiles(root: string): string[] {

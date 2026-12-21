@@ -1,12 +1,16 @@
-import { existsSync, mkdirSync } from 'fs'
+import { existsSync, mkdirSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { app, BrowserWindow, dialog, ipcMain, session, WebContentsView } from 'electron'
-import type { AppConfig, McpServerConfig } from '../shared/types'
+import type { AppConfig, ChatAttachment, McpServerConfig, ThemePalette } from '../shared/types'
+import { getDemoRepository } from './analytics/demoData'
+import { UsageRepository } from './analytics/repository'
+import { localDay } from './analytics/usage'
 import { McpHost } from './mcp/mcpHost'
 import { MockProvider } from './providers/mockProvider'
 import { OpenAIApiProvider } from './providers/openaiApiProvider'
-import { WebRelayBridge } from './providers/webRelayBridge'
+import { WebRelayBridge, type CapturedReplyPayload } from './providers/webRelayBridge'
 import { AgentRuntime } from './runtime/agentRuntime'
+import { SkillManager } from './skills/skillManager'
 import { SqliteStore } from './store/sqliteStore'
 import { CommandRunner } from './terminal/commandRunner'
 import { PtyManager } from './terminal/ptyManager'
@@ -39,19 +43,49 @@ function defaultConfig(): AppConfig {
     maxTurns: 30,
     maxConsecutiveErrors: 3,
     commandTimeoutSec: 120,
-    mcpServers: []
+    mcpServers: [],
+    analyticsEstimateFallback: true,
+    themePalette: 'obsidian-dark',
+    customSkillDirs: [],
+    disabledSkillIds: []
   }
+}
+
+function getTitleBarOverlayOptions(palette: ThemePalette): {
+  color: string
+  symbolColor: string
+  height: number
+} {
+  if (palette === 'crystal-light') {
+    return { color: '#e8eef6', symbolColor: '#1e293b', height: 48 }
+  }
+  if (palette === 'folio-light') {
+    return { color: '#efeae1', symbolColor: '#2c2723', height: 48 }
+  }
+  if (palette === 'basalt-dark') {
+    return { color: '#10100f', symbolColor: '#ded9ce', height: 48 }
+  }
+  return { color: '#09090b', symbolColor: '#d4d4dc', height: 48 }
+}
+
+function getBackgroundForPalette(palette: ThemePalette): string {
+  if (palette === 'crystal-light') return '#f4f7fb'
+  if (palette === 'folio-light') return '#f7f4ee'
+  if (palette === 'basalt-dark') return '#141413'
+  return '#0e0e11'
 }
 
 let mainWindow: BrowserWindow | null = null
 let relayView: WebContentsView | null = null
 let store: SqliteStore
+let analyticsRepo: UsageRepository
 let config: AppConfig
 let workspace: WorkspaceManager
 let mcpHost: McpHost
 let commandRunner: CommandRunner
 let ptyManager: PtyManager
 let relayBridge: WebRelayBridge
+let skillManager: SkillManager
 let runtime: AgentRuntime
 
 function assertTrustedSender(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): void {
@@ -66,8 +100,12 @@ function initServices(): void {
   const dbPath = isSmokeTest
     ? join(app.getPath('temp'), `kyson-smoke-${Date.now()}.sqlite`)
     : join(userDataDir, 'kyson-agent.sqlite')
+  const analyticsPath = isSmokeTest
+    ? join(app.getPath('temp'), `kyson-analytics-smoke-${Date.now()}.sqlite`)
+    : join(userDataDir, 'kyson-analytics.sqlite')
 
   store = new SqliteStore(dbPath)
+  analyticsRepo = new UsageRepository(analyticsPath, 'Asia/Shanghai')
   const saved = store.getConfig<Partial<AppConfig>>('app_config')
   config = { ...defaultConfig(), ...(saved || {}) }
   if (!existsSync(config.workspaceRoot)) {
@@ -81,6 +119,7 @@ function initServices(): void {
   ptyManager = new PtyManager(config.workspaceRoot)
   relayBridge = new WebRelayBridge()
   relayBridge.setApiPatterns(config.relayApiPatterns)
+  skillManager = new SkillManager()
 
   runtime = new AgentRuntime({
     store,
@@ -88,7 +127,10 @@ function initServices(): void {
     mcpHost,
     commandRunner,
     getConfig: () => config,
-    onSendWebMessage: (text) => relayBridge.sendMessageToPage(text)
+    analytics: analyticsRepo,
+    skillManager,
+    onSendWebMessage: (text, attachmentPaths) =>
+      relayBridge.sendMessageToPage(text, attachmentPaths)
   })
 
   runtime.registerProvider(new MockProvider())
@@ -100,9 +142,17 @@ function initServices(): void {
     }))
   )
 
-  relayBridge.on('captured-reply', (replyText: string) => {
+  relayBridge.on('captured-reply', (payload: CapturedReplyPayload | string) => {
     if (config.provider === 'web-relay' && config.relayAutoBridge) {
-      void runtime.submitManualModelReply(replyText)
+      if (typeof payload === 'string') {
+        void runtime.submitManualModelReply(payload)
+      } else {
+        void runtime.submitManualModelReply(payload.text, {
+          rawUsage: payload.rawUsage,
+          usageFormat: payload.usageFormat,
+          model: payload.model
+        })
+      }
     }
   })
 
@@ -142,6 +192,14 @@ function registerIpc(): void {
     }
     if (patch.uiMode === 'native-chat' && relayView) {
       relayView.setVisible(false)
+    }
+    if (patch.themePalette && mainWindow && !mainWindow.isDestroyed()) {
+      try {
+        mainWindow.setTitleBarOverlay(getTitleBarOverlayOptions(patch.themePalette))
+        mainWindow.setBackgroundColor(getBackgroundForPalette(patch.themePalette))
+      } catch {
+        // ignore on non-overlay platforms
+      }
     }
     store.setConfig('app_config', config)
     return config
@@ -183,9 +241,109 @@ function registerIpc(): void {
     return runtime.getSnapshot()
   })
 
-  ipcMain.handle('kyson:runtime:start', async (e, goal: string, checkpointSummary?: string) => {
+  ipcMain.handle(
+    'kyson:runtime:start',
+    async (e, goal: string, checkpointSummary?: string, attachments?: ChatAttachment[]) => {
+      assertTrustedSender(e)
+      return runtime.startTask(goal, checkpointSummary, attachments || [])
+    }
+  )
+
+  ipcMain.handle('kyson:attachments:pick', async (e) => {
     assertTrustedSender(e)
-    return runtime.startTask(goal, checkpointSummary)
+    if (!mainWindow) return []
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: '选择要附加到对话的文件（图片 / PDF / SKILL.md / 代码）',
+      properties: ['openFile', 'multiSelections']
+    })
+    if (res.canceled || res.filePaths.length === 0) return []
+    const list: ChatAttachment[] = []
+    for (const fp of res.filePaths) {
+      try {
+        list.push(skillManager.inspectAttachment(fp, config.workspaceRoot))
+      } catch {
+        // skip unreadable item
+      }
+    }
+    return list
+  })
+
+  ipcMain.handle('kyson:attachments:inspect', (e, absPaths: string[]) => {
+    assertTrustedSender(e)
+    const list: ChatAttachment[] = []
+    for (const fp of absPaths || []) {
+      if (typeof fp !== 'string' || !fp.trim()) continue
+      try {
+        list.push(skillManager.inspectAttachment(fp, config.workspaceRoot))
+      } catch {
+        // skip invalid path
+      }
+    }
+    return list
+  })
+
+  ipcMain.handle('kyson:relay:uploadFiles', async (e, absPaths: string[]) => {
+    assertTrustedSender(e)
+    return relayBridge.attachFilesToPage(absPaths || [])
+  })
+
+  ipcMain.handle('kyson:skills:list', (e) => {
+    assertTrustedSender(e)
+    return skillManager.discover(
+      config.workspaceRoot,
+      config.customSkillDirs || [],
+      config.disabledSkillIds || []
+    )
+  })
+
+  ipcMain.handle('kyson:skills:toggle', (e, skillId: string) => {
+    assertTrustedSender(e)
+    const disabled = new Set(config.disabledSkillIds || [])
+    if (disabled.has(skillId)) disabled.delete(skillId)
+    else disabled.add(skillId)
+    config = { ...config, disabledSkillIds: Array.from(disabled) }
+    store.setConfig('app_config', config)
+    return skillManager.discover(
+      config.workspaceRoot,
+      config.customSkillDirs || [],
+      config.disabledSkillIds || []
+    )
+  })
+
+  ipcMain.handle('kyson:skills:import', async (e) => {
+    assertTrustedSender(e)
+    if (!mainWindow) return []
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: '导入 Skill（选择包含 SKILL.md 的目录或 SKILL.md 文件）',
+      properties: ['openFile', 'openDirectory'],
+      filters: [{ name: 'Skill Markdown', extensions: ['md'] }]
+    })
+    if (res.canceled || !res.filePaths[0]) {
+      return skillManager.discover(
+        config.workspaceRoot,
+        config.customSkillDirs || [],
+        config.disabledSkillIds || []
+      )
+    }
+    const chosen = res.filePaths[0]
+    const nextDirs = Array.from(new Set([...(config.customSkillDirs || []), chosen]))
+    config = { ...config, customSkillDirs: nextDirs }
+    store.setConfig('app_config', config)
+    return skillManager.discover(
+      config.workspaceRoot,
+      config.customSkillDirs || [],
+      config.disabledSkillIds || []
+    )
+  })
+
+  ipcMain.handle('kyson:skills:read', (e, skillName: string, relFile = 'SKILL.md') => {
+    assertTrustedSender(e)
+    skillManager.discover(
+      config.workspaceRoot,
+      config.customSkillDirs || [],
+      config.disabledSkillIds || []
+    )
+    return skillManager.readSkillFile(skillName, relFile, { allowDisabled: true })
   })
 
   ipcMain.handle('kyson:runtime:manualReply', async (e, rawReply: string) => {
@@ -269,6 +427,67 @@ function registerIpc(): void {
     relayBridge.reload()
   })
 
+  ipcMain.handle(
+    'kyson:analytics:overview',
+    (
+      e,
+      params: { days?: number; workspace?: string | null; demo?: boolean } = {}
+    ) => {
+      assertTrustedSender(e)
+      const isDemo = Boolean(params.demo)
+      const repo = isDemo ? getDemoRepository(analyticsRepo.timezone) : analyticsRepo
+      const spanDays = Math.min(365, Math.max(1, Math.floor(Number(params.days) || 30)))
+      const nowMs = Date.now()
+      const from = localDay(nowMs - (spanDays - 1) * 86400000, repo.timezone)
+      const to = localDay(nowMs + 86400000, repo.timezone)
+      const ws = params.workspace ? String(params.workspace) : null
+      return repo.overview(from, to, ws, null, isDemo)
+    }
+  )
+
+  ipcMain.handle(
+    'kyson:analytics:sessionDetail',
+    (e, params: { sessionId: string; demo?: boolean }) => {
+      assertTrustedSender(e)
+      const repo = params.demo ? getDemoRepository(analyticsRepo.timezone) : analyticsRepo
+      return repo.sessionDetail(String(params.sessionId || ''))
+    }
+  )
+
+  ipcMain.handle(
+    'kyson:analytics:export',
+    async (
+      e,
+      params: { days?: number; workspace?: string | null; format: 'json' | 'csv'; demo?: boolean }
+    ) => {
+      assertTrustedSender(e)
+      const isDemo = Boolean(params.demo)
+      const repo = isDemo ? getDemoRepository(analyticsRepo.timezone) : analyticsRepo
+      const spanDays = Math.min(365, Math.max(1, Math.floor(Number(params.days) || 30)))
+      const nowMs = Date.now()
+      const from = localDay(nowMs - (spanDays - 1) * 86400000, repo.timezone)
+      const to = localDay(nowMs + 86400000, repo.timezone)
+      const ws = params.workspace ? String(params.workspace) : null
+      const fmt = params.format === 'csv' ? 'csv' : 'json'
+      const content = repo.exportData(from, to, ws, fmt)
+      if (!mainWindow) return { savedPath: null, content }
+      const res = await dialog.showSaveDialog(mainWindow, {
+        title: '导出 Kyson Agent 统计报告',
+        defaultPath: `kyson-analytics-${from}-to-${localDay(nowMs, repo.timezone)}.${fmt}`,
+        filters: [{ name: fmt.toUpperCase(), extensions: [fmt] }]
+      })
+      if (res.canceled || !res.filePath) return { savedPath: null, content }
+      writeFileSync(res.filePath, content, 'utf8')
+      return { savedPath: res.filePath, content }
+    }
+  )
+
+  ipcMain.handle('kyson:analytics:clear', (e) => {
+    assertTrustedSender(e)
+    analyticsRepo.clearAll()
+    return true
+  })
+
   ipcMain.on(
     'kyson:relay:bounds',
     (e, bounds: { x: number; y: number; width: number; height: number; visible: boolean }) => {
@@ -290,6 +509,7 @@ function registerIpc(): void {
 
 function createWindow(): void {
   const iconCandidate = join(__dirname, '../../build/icon.png')
+  const palette = config.themePalette || 'obsidian-dark'
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -298,7 +518,9 @@ function createWindow(): void {
     show: !isSmokeTest,
     title: 'Kyson Agent',
     icon: existsSync(iconCandidate) ? iconCandidate : undefined,
-    backgroundColor: '#0b0e14',
+    titleBarStyle: 'hidden',
+    titleBarOverlay: getTitleBarOverlayOptions(palette),
+    backgroundColor: getBackgroundForPalette(palette),
     webPreferences: {
       preload: join(__dirname, '../preload/index.cjs'),
       nodeIntegration: false,
@@ -361,5 +583,6 @@ app.on('before-quit', () => {
   commandRunner?.cancelAll()
   ptyManager?.dispose()
   void mcpHost?.disposeAll()
+  analyticsRepo?.close()
   store?.close()
 })

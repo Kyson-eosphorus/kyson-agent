@@ -11,7 +11,8 @@ export const DiffViewer: React.FC<{ diff: string }> = ({ diff }) => {
         else if (line.startsWith('@@')) cls += ' diff-hunk'
         return (
           <div key={idx} className={cls}>
-            {line || ' '}
+            <span className="diff-gutter">{idx + 1}</span>
+            <span>{line || ' '}</span>
           </div>
         )
       })}

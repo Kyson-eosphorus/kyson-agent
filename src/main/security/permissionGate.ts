@@ -4,7 +4,13 @@ import { isSensitivePath } from '../workspace/workspaceManager'
 export type PermissionDecision = 'auto' | 'ask' | 'deny'
 
 export function classifyToolRisk(toolName: string): RiskLevel {
-  if (toolName === 'workspace.list' || toolName === 'workspace.read' || toolName === 'workspace.search') {
+  if (
+    toolName === 'workspace.list' ||
+    toolName === 'workspace.read' ||
+    toolName === 'workspace.read_image' ||
+    toolName === 'workspace.search' ||
+    toolName === 'skill.read'
+  ) {
     return 'read'
   }
   if (toolName === 'workspace.edit' || toolName === 'workspace.write') {

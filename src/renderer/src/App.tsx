@@ -1,10 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react'
 import {
+  BarChart3,
   Check,
   Copy,
   FileCode2,
   FolderOpen,
   History,
+  Paperclip,
   Play,
   Plug,
   RefreshCw,
@@ -12,25 +14,53 @@ import {
   Send,
   Settings as SettingsIcon,
   ShieldAlert,
+  Sparkles,
   Square,
   Terminal as TerminalIcon,
+  Upload,
   X
 } from 'lucide-react'
 import type {
   AppConfig,
+  ChatAttachment,
   McpServerConfig,
   McpServerStatus,
   ProviderKind,
   RuntimeSnapshot,
+  SkillInfo,
   TaskCheckpoint,
+  ThemePalette,
   UIMode,
   WebRelayStatus,
   WorkspaceEntry
 } from '../../shared/types'
+import { AnalyticsPane } from './components/AnalyticsPane'
+import { ContextVial } from './components/ContextVial'
 import { DiffViewer } from './components/DiffViewer'
+import { KysonLogo } from './components/KysonLogo'
 import { TerminalPane } from './components/TerminalPane'
 
-type RightTab = 'run' | 'files' | 'terminal' | 'mcp' | 'settings'
+const PALETTE_OPTIONS: Array<{
+  id: ThemePalette
+  name: string
+  desc: string
+  bg: string
+  accent: string
+  isLight: boolean
+}> = [
+  { id: 'obsidian-dark', name: '深空黑曜', desc: 'Obsidian Neutral · 旗舰深色', bg: '#0e0e11', accent: '#5b89d6', isLight: false },
+  { id: 'basalt-dark', name: '暖炭玄岩', desc: 'Basalt Editorial · 暖调深色', bg: '#141413', accent: '#d97757', isLight: false },
+  { id: 'crystal-light', name: '白昼冷晶', desc: 'Daylight Crystal · 冷晶浅色', bg: '#f4f7fb', accent: '#2563eb', isLight: true },
+  { id: 'folio-light', name: '暖白画册', desc: 'Warm Folio · 纸质暖白', bg: '#f7f4ee', accent: '#c86443', isLight: true }
+]
+
+type RightTab = 'run' | 'files' | 'terminal' | 'mcp' | 'skills' | 'analytics' | 'settings'
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes}B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)}MB`
+}
 
 export const App: React.FC = () => {
   const [config, setConfig] = useState<AppConfig | null>(null)
@@ -56,6 +86,13 @@ export const App: React.FC = () => {
   const [mcpStatuses, setMcpStatuses] = useState<McpServerStatus[]>([])
   const [mcpJsonText, setMcpJsonText] = useState('{\n  "mcpServers": {}\n}')
   const [mcpError, setMcpError] = useState('')
+  const [analyticsExpanded, setAnalyticsExpanded] = useState(false)
+  const [analyticsTick, setAnalyticsTick] = useState(0)
+
+  const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([])
+  const [dragActive, setDragActive] = useState(false)
+  const [skills, setSkills] = useState<SkillInfo[]>([])
+  const [previewSkill, setPreviewSkill] = useState<{ name: string; content: string } | null>(null)
 
   const relayViewportRef = useRef<HTMLDivElement | null>(null)
 
@@ -70,14 +107,16 @@ export const App: React.FC = () => {
       window.kyson.getSnapshot(),
       window.kyson.relayGetStatus(),
       window.kyson.listWorkspace('.'),
-      window.kyson.getMcpStatuses()
-    ]).then(([cfg, snap, rStatus, tree, mcps]) => {
+      window.kyson.getMcpStatuses(),
+      window.kyson.listSkills()
+    ]).then(([cfg, snap, rStatus, tree, mcps, sks]) => {
       setConfig(cfg)
       setUrlInput(cfg.relayUrl)
       setSnapshot(snap)
       setRelayStatus(rStatus)
       setFiles(tree)
       setMcpStatuses(mcps)
+      setSkills(sks)
       const mcpObj: Record<string, unknown> = {}
       for (const s of cfg.mcpServers) {
         mcpObj[s.id] = {
@@ -92,7 +131,12 @@ export const App: React.FC = () => {
       setMcpJsonText(JSON.stringify({ mcpServers: mcpObj }, null, 2))
     })
 
-    const unsubSnap = window.kyson.onSnapshot((snap) => setSnapshot(snap))
+    const unsubSnap = window.kyson.onSnapshot((snap) => {
+      setSnapshot(snap)
+      if (snap.status === 'COMPLETED' || snap.status === 'WAIT_APPROVAL' || snap.status === 'PAUSED') {
+        setAnalyticsTick((t) => t + 1)
+      }
+    })
     const unsubRelay = window.kyson.onRelayStatus((st) => setRelayStatus(st))
     return () => {
       unsubSnap()
@@ -102,8 +146,9 @@ export const App: React.FC = () => {
 
   // Keep WebContentsView bounds aligned with left viewport in split-web mode
   useEffect(() => {
+    const isFullWidthAnalytics = rightTab === 'analytics' && analyticsExpanded
     const syncBounds = (): void => {
-      if (!config || config.uiMode !== 'split-web' || manualOpen || handover) {
+      if (!config || config.uiMode !== 'split-web' || manualOpen || handover || isFullWidthAnalytics) {
         window.kyson.relaySetBounds({ x: 0, y: 0, width: 0, height: 0, visible: false })
         return
       }
@@ -128,12 +173,19 @@ export const App: React.FC = () => {
       ro?.disconnect()
       window.removeEventListener('resize', syncBounds)
     }
-  }, [config?.uiMode, manualOpen, handover])
+  }, [config?.uiMode, manualOpen, handover, rightTab, analyticsExpanded])
 
   const patchConfig = async (patch: Partial<AppConfig>): Promise<void> => {
     const updated = await window.kyson.updateConfig(patch)
     setConfig(updated)
   }
+
+  const activePalette: ThemePalette = config?.themePalette || 'obsidian-dark'
+  const activePaletteInfo = PALETTE_OPTIONS.find((p) => p.id === activePalette) || PALETTE_OPTIONS[0]
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-palette', activePalette)
+  }, [activePalette])
 
   const refreshFiles = async (): Promise<void> => {
     const tree = await window.kyson.listWorkspace('.')
@@ -146,16 +198,103 @@ export const App: React.FC = () => {
       const cfg = await window.kyson.getConfig()
       setConfig(cfg)
       await refreshFiles()
+      setSkills(await window.kyson.listSkills())
       notify(`Workspace 已切换为 ${chosen}`)
     }
   }
 
+  const mergeAttachments = (incoming: ChatAttachment[]): void => {
+    if (incoming.length === 0) return
+    setPendingAttachments((prev) => {
+      const seen = new Set(prev.map((p) => p.absPath.toLowerCase()))
+      const next = [...prev]
+      for (const item of incoming) {
+        if (!seen.has(item.absPath.toLowerCase())) {
+          seen.add(item.absPath.toLowerCase())
+          next.push(item)
+        }
+      }
+      return next
+    })
+  }
+
+  const handlePickAttachments = async (): Promise<void> => {
+    const picked = await window.kyson.pickAttachments()
+    if (picked.length > 0) {
+      mergeAttachments(picked)
+      notify(`已添加 ${picked.length} 个附件`)
+    }
+  }
+
+  const handleDropFiles = async (e: React.DragEvent): Promise<void> => {
+    e.preventDefault()
+    e.stopPropagation()
+    setDragActive(false)
+    const filesArr = Array.from(e.dataTransfer.files || [])
+    if (filesArr.length === 0) return
+    const paths: string[] = []
+    for (const f of filesArr) {
+      try {
+        const p = window.kyson.getPathForFile(f)
+        if (p) paths.push(p)
+      } catch {
+        // ignore non-disk drag item
+      }
+    }
+    if (paths.length === 0) return
+    const inspected = await window.kyson.inspectAttachments(paths)
+    if (inspected.length > 0) {
+      mergeAttachments(inspected)
+      notify(`已拖入 ${inspected.length} 个附件`)
+    }
+  }
+
+  const handleUploadAttachmentsToRelay = async (): Promise<void> => {
+    if (pendingAttachments.length === 0) return
+    const res = await window.kyson.relayUploadFiles(pendingAttachments.map((a) => a.absPath))
+    if (res.attached) {
+      notify(`已将 ${res.count} 个附件直接上传至左侧网页输入框`)
+    } else {
+      notify(res.reason || '未能自动上传附件至网页')
+    }
+  }
+
   const handleStartTask = async (): Promise<void> => {
-    if (!goalInput.trim()) return
+    if (!goalInput.trim() && pendingAttachments.length === 0) return
     const text = goalInput
+    const atts = pendingAttachments
     setGoalInput('')
-    await window.kyson.startTask(text)
+    setPendingAttachments([])
+    await window.kyson.startTask(text, undefined, atts)
     await refreshFiles()
+  }
+
+  const renderAttachmentStrip = (): React.ReactNode => {
+    if (pendingAttachments.length === 0) return null
+    return (
+      <div className="attachment-strip">
+        {pendingAttachments.map((att) => (
+          <div key={att.id} className={`att-chip att-${att.kind}`} title={att.absPath}>
+            {att.kind === 'image' && att.previewDataUrl ? (
+              <img src={att.previewDataUrl} alt={att.name} className="att-thumb" />
+            ) : (
+              <span className="att-tag">{att.kind === 'skill' ? 'SKILL' : att.kind.toUpperCase()}</span>
+            )}
+            <span className="att-name">{att.name}</span>
+            <span className="att-size">{formatBytes(att.size)}</span>
+            <button
+              type="button"
+              className="att-remove"
+              onClick={() =>
+                setPendingAttachments((prev) => prev.filter((item) => item.id !== att.id))
+              }
+            >
+              <X size={11} />
+            </button>
+          </div>
+        ))}
+      </div>
+    )
   }
 
   const handleCopyBootstrap = async (): Promise<void> => {
@@ -275,7 +414,7 @@ export const App: React.FC = () => {
             }
           }}
         >
-          <span style={{ color: entry.isDir ? 'var(--cyan)' : 'var(--muted)' }}>
+          <span style={{ color: entry.isDir ? 'var(--primary)' : 'var(--muted)' }}>
             {entry.isDir ? '▸' : '•'}
           </span>
           <span>{entry.name}</span>
@@ -285,28 +424,39 @@ export const App: React.FC = () => {
     ))
 
   return (
-    <div className="app-shell">
-      {/* Top Bar */}
+    <div className="app-shell" data-palette={activePalette}>
+      {/* Frameless Optical Top Bar */}
       <header className="topbar">
         <div className="brand">
-          <span className="brand-mark">◆</span>
+          <KysonLogo size={22} />
           <span>KYSON AGENT</span>
-          <span className="brand-sub">Local MCP &amp; Web-Relay Workbench</span>
+          <span className="brand-pill">PRISM</span>
+          <button
+            className="btn"
+            style={{ padding: '4px 9px', fontSize: 11.5, marginLeft: 4 }}
+            onClick={() => void handlePickWorkspace()}
+            title={config.workspaceRoot}
+          >
+            <FolderOpen size={13} />
+            {config.workspaceRoot.split(/[\\/]/).filter(Boolean).pop() || 'Workspace'}
+          </button>
         </div>
 
         <div className="toolbar-group">
-          <button
-            className={`btn ${config.uiMode === 'split-web' ? 'btn-active' : ''}`}
-            onClick={() => void patchConfig({ uiMode: 'split-web' as UIMode })}
-          >
-            模式 A · 网页分栏
-          </button>
-          <button
-            className={`btn ${config.uiMode === 'native-chat' ? 'btn-active' : ''}`}
-            onClick={() => void patchConfig({ uiMode: 'native-chat' as UIMode })}
-          >
-            模式 B · 沉浸对话
-          </button>
+          <div className="seg-control">
+            <button
+              className={`seg-btn ${config.uiMode === 'split-web' ? 'active' : ''}`}
+              onClick={() => void patchConfig({ uiMode: 'split-web' as UIMode })}
+            >
+              网页分栏 A
+            </button>
+            <button
+              className={`seg-btn ${config.uiMode === 'native-chat' ? 'active' : ''}`}
+              onClick={() => void patchConfig({ uiMode: 'native-chat' as UIMode })}
+            >
+              沉浸对话 B
+            </button>
+          </div>
 
           <select
             className="select"
@@ -317,24 +467,40 @@ export const App: React.FC = () => {
             <option value="openai-api">引擎：OpenAI 兼容 API</option>
             <option value="mock">引擎：Mock 闭环演练</option>
           </select>
-
-          <button className="btn" onClick={() => void handlePickWorkspace()} title={config.workspaceRoot}>
-            <FolderOpen size={14} />
-            {config.workspaceRoot.split(/[\\/]/).filter(Boolean).pop() || 'Workspace'}
-          </button>
         </div>
 
         <div className="toolbar-group">
+          <div className="palette-pill no-drag" title="切换四象限光学配色">
+            {PALETTE_OPTIONS.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                className={`swatch-dot ${activePalette === p.id ? 'active' : ''}`}
+                style={{
+                  background: `linear-gradient(135deg, ${p.bg} 48%, ${p.accent} 52%)`
+                }}
+                title={`${p.name} (${p.desc})`}
+                onClick={() => void patchConfig({ themePalette: p.id })}
+              />
+            ))}
+          </div>
+
+          <ContextVial
+            compact
+            contextWindow={snapshot.contextWindow}
+            onClick={() => setRightTab('analytics')}
+          />
+
           <span className={statusBadgeClass}>
-            {snapshot.status} · Turn {snapshot.turn}
+            {snapshot.status} · T{snapshot.turn}
           </span>
           <button className="btn" onClick={() => void handleGenerateHandover()}>
-            <History size={14} />
-            接力检查点
+            <History size={13} />
+            接力
           </button>
           {(snapshot.status === 'MODEL_STREAM' || snapshot.status === 'EXECUTE') && (
             <button className="btn btn-danger" onClick={() => void window.kyson.cancelRun()}>
-              <Square size={13} />
+              <Square size={12} />
               停止
             </button>
           )}
@@ -345,15 +511,16 @@ export const App: React.FC = () => {
         <div
           style={{
             position: 'fixed',
-            top: 60,
+            top: 58,
             right: 16,
             zIndex: 9999,
-            background: '#132a23',
-            border: '1px solid var(--accent)',
-            color: '#a7f3d0',
-            padding: '8px 14px',
-            borderRadius: 8,
-            boxShadow: '0 8px 24px rgba(0,0,0,0.45)'
+            background: 'var(--popover-bg)',
+            backdropFilter: 'blur(14px)',
+            border: '1px solid var(--primary-border)',
+            color: 'var(--text)',
+            padding: '9px 14px',
+            borderRadius: 10,
+            boxShadow: 'var(--elevation-2)'
           }}
         >
           {toast}
@@ -408,8 +575,16 @@ export const App: React.FC = () => {
       )}
 
       {/* Main Split Area */}
-      <div className="main-split">
+      <div
+        className="main-split"
+        style={
+          rightTab === 'analytics' && analyticsExpanded
+            ? { gridTemplateColumns: '1fr' }
+            : undefined
+        }
+      >
         {/* LEFT PANE */}
+        {!(rightTab === 'analytics' && analyticsExpanded) && (
         <section className="left-pane">
           {config.uiMode === 'split-web' ? (
             <>
@@ -499,8 +674,36 @@ export const App: React.FC = () => {
                 <span>{relayStatus?.loading ? '正在加载网页中转站...' : 'WebContentsView 网页区域'}</span>
               </div>
 
-              <div className="chat-composer" style={{ padding: 8 }}>
-                <div style={{ display: 'flex', gap: 8 }}>
+              <div
+                className={`chat-composer ${dragActive ? 'drag-over' : ''}`}
+                style={{ padding: 8 }}
+                onDragOver={(e) => {
+                  e.preventDefault()
+                  setDragActive(true)
+                }}
+                onDragLeave={() => setDragActive(false)}
+                onDrop={(e) => void handleDropFiles(e)}
+              >
+                {renderAttachmentStrip()}
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    title="添加文件附件（支持图片 / PDF / SKILL.md / 代码）"
+                    onClick={() => void handlePickAttachments()}
+                  >
+                    <Paperclip size={13} /> 附件
+                  </button>
+                  {pendingAttachments.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn"
+                      title="直接通过 CDP 将当前附件上传到左侧网页中转站输入框"
+                      onClick={() => void handleUploadAttachmentsToRelay()}
+                    >
+                      <Upload size={13} /> 传到网页
+                    </button>
+                  )}
                   <input
                     className="input"
                     style={{ flex: 1 }}
@@ -509,7 +712,7 @@ export const App: React.FC = () => {
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') void handleStartTask()
                     }}
-                    placeholder="输入任务目标并启动 Agent（将按当前引擎自动派发或生成首轮协议）..."
+                    placeholder="输入任务目标并启动 Agent（支持拖拽文件到此处作为附件）..."
                   />
                   <button className="btn btn-accent" onClick={() => void handleStartTask()}>
                     <Play size={13} /> 启动任务
@@ -521,11 +724,48 @@ export const App: React.FC = () => {
             <>
               <div className="chat-stream">
                 {snapshot.messages.length === 0 && (
-                  <div className="card" style={{ color: 'var(--muted)' }}>
-                    <strong>沉浸对话模式（模式 B）</strong>
-                    <p style={{ marginBottom: 0 }}>
-                      共用同一套本地 Agent Runtime。你可以切换顶部引擎为「Mock 闭环演练」立即测试「读文件 → 局部 Diff 审批 → 跑测试」完整链路，或配置「OpenAI 兼容 API」直接使用。
+                  <div className="studio-hero">
+                    <div className="studio-aurora" />
+                    <KysonLogo size={54} />
+                    <h2 className="studio-title">Kyson Studio</h2>
+                    <p className="studio-sub">
+                      光学黑曜桌面工作台 · 本地 MCP 宿主、红绿 Diff 审查与网页中转协同共用同一套安全执行内核。
                     </p>
+                    <div className="studio-quick-grid">
+                      <button
+                        type="button"
+                        className="studio-quick-card"
+                        onClick={async () => {
+                          await patchConfig({ provider: 'mock' })
+                          await window.kyson.startTask('运行 Mock 闭环演练：检查工作区并提出修复')
+                        }}
+                      >
+                        <strong>◆ Mock 闭环演练</strong>
+                        <span>离线跑通读文件、局部 Diff 审批、命令验证与统计入库</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="studio-quick-card"
+                        onClick={() => {
+                          setRightTab('files')
+                          void refreshFiles()
+                        }}
+                      >
+                        <strong>◇ 浏览 Workspace</strong>
+                        <span>查看当前受沙箱保护的项目文件树与内容哈希</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="studio-quick-card"
+                        onClick={() => {
+                          setRightTab('analytics')
+                          setAnalyticsExpanded(true)
+                        }}
+                      >
+                        <strong>◈ 365 天统计中心</strong>
+                        <span>查看活跃度热力图、Token 来源覆盖与上下文试管</span>
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -535,6 +775,23 @@ export const App: React.FC = () => {
                       {m.role === 'user' ? '你' : m.role === 'assistant' ? 'Kyson Agent' : '工具执行结果'}
                     </div>
                     <div>{m.content}</div>
+                    {m.attachments && m.attachments.length > 0 && (
+                      <div className="attachment-strip" style={{ marginTop: 8 }}>
+                        {m.attachments.map((att) => (
+                          <div key={att.id} className={`att-chip att-${att.kind}`}>
+                            {att.kind === 'image' && att.previewDataUrl ? (
+                              <img src={att.previewDataUrl} alt={att.name} className="att-thumb" />
+                            ) : (
+                              <span className="att-tag">
+                                {att.kind === 'skill' ? 'SKILL' : att.kind.toUpperCase()}
+                              </span>
+                            )}
+                            <span className="att-name">{att.name}</span>
+                            <span className="att-size">{formatBytes(att.size)}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                     {m.toolCalls && m.toolCalls.length > 0 && (
                       <div style={{ marginTop: 8, display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                         {m.toolCalls.map((c) => (
@@ -549,7 +806,7 @@ export const App: React.FC = () => {
 
                 {snapshot.streamingText && (
                   <div className="chat-bubble assistant">
-                    <div style={{ fontSize: 11, color: 'var(--accent)', marginBottom: 4 }}>
+                    <div style={{ fontSize: 11, color: 'var(--primary)', marginBottom: 4 }}>
                       正在生成...
                     </div>
                     <div>{snapshot.streamingText}</div>
@@ -558,31 +815,52 @@ export const App: React.FC = () => {
               </div>
 
               <div className="chat-composer">
-                <textarea
-                  className="textarea"
-                  rows={3}
-                  value={goalInput}
-                  onChange={(e) => setGoalInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey) {
-                      e.preventDefault()
-                      void handleStartTask()
-                    }
+                <div
+                  className={`composer-dock ${dragActive ? 'drag-over' : ''}`}
+                  onDragOver={(e) => {
+                    e.preventDefault()
+                    setDragActive(true)
                   }}
-                  placeholder="描述你的工程任务（Enter 发送，Shift+Enter 换行）..."
-                />
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ color: 'var(--muted)', fontSize: 11.5 }}>
-                    当前引擎：{config.provider} · 最大轮次 {config.maxTurns}
-                  </span>
-                  <button className="btn btn-accent" onClick={() => void handleStartTask()}>
-                    <Send size={13} /> 发送任务
-                  </button>
+                  onDragLeave={() => setDragActive(false)}
+                  onDrop={(e) => void handleDropFiles(e)}
+                >
+                  {renderAttachmentStrip()}
+                  <textarea
+                    className="textarea"
+                    rows={3}
+                    value={goalInput}
+                    onChange={(e) => setGoalInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault()
+                        void handleStartTask()
+                      }
+                    }}
+                    placeholder="描述你的工程任务，或点击「添加附件」/直接拖拽图片、PDF、SKILL.md 到此处..."
+                  />
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <div className="toolbar-group">
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => void handlePickAttachments()}
+                      >
+                        <Paperclip size={13} /> 添加附件
+                      </button>
+                      <span style={{ color: 'var(--muted)', fontSize: 11.5 }}>
+                        {config.provider} · T{config.maxTurns} · 已启用 {skills.filter((s) => s.enabled).length} Skill
+                      </span>
+                    </div>
+                    <button className="btn btn-accent" onClick={() => void handleStartTask()}>
+                      <Send size={13} /> 发送任务
+                    </button>
+                  </div>
                 </div>
               </div>
             </>
           )}
         </section>
+        )}
 
         {/* RIGHT PANE */}
         <section className="right-pane">
@@ -615,7 +893,22 @@ export const App: React.FC = () => {
               className={`tab-btn ${rightTab === 'mcp' ? 'active' : ''}`}
               onClick={() => setRightTab('mcp')}
             >
-              <Plug size={14} /> MCP 服务 ({mcpStatuses.filter((m) => m.connected).length})
+              <Plug size={14} /> MCP ({mcpStatuses.filter((m) => m.connected).length})
+            </button>
+            <button
+              className={`tab-btn ${rightTab === 'skills' ? 'active' : ''}`}
+              onClick={async () => {
+                setRightTab('skills')
+                setSkills(await window.kyson.listSkills())
+              }}
+            >
+              <Sparkles size={14} /> Skills ({skills.filter((s) => s.enabled).length})
+            </button>
+            <button
+              className={`tab-btn ${rightTab === 'analytics' ? 'active' : ''}`}
+              onClick={() => setRightTab('analytics')}
+            >
+              <BarChart3 size={14} /> 统计中心
             </button>
             <button
               className={`tab-btn ${rightTab === 'settings' ? 'active' : ''}`}
@@ -658,13 +951,13 @@ export const App: React.FC = () => {
                 </div>
 
                 {snapshot.errorMessage && (
-                  <div className="card" style={{ borderColor: 'var(--danger)', color: '#fca5a5' }}>
+                  <div className="card" style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}>
                     {snapshot.errorMessage}
                   </div>
                 )}
 
                 {snapshot.pendingApprovals.map((apr) => (
-                  <div key={apr.id} className="card" style={{ borderColor: 'var(--warn)' }}>
+                  <div key={apr.id} className="card approval-card">
                     <div className="card-title">
                       <span>待审批 · {apr.summary}</span>
                       <span className="badge badge-warn">{apr.risk}</span>
@@ -762,7 +1055,120 @@ export const App: React.FC = () => {
               </>
             )}
 
-            {rightTab === 'terminal' && <TerminalPane active={rightTab === 'terminal'} />}
+            {rightTab === 'terminal' && (
+              <TerminalPane active={rightTab === 'terminal'} isLight={activePaletteInfo.isLight} />
+            )}
+
+            {rightTab === 'skills' && (
+              <>
+                <div className="card">
+                  <div className="card-title">
+                    <span>本地 Skills 技能库（自动扫描 .agents/skills）</span>
+                    <div className="toolbar-group">
+                      <button
+                        className="btn"
+                        onClick={async () => setSkills(await window.kyson.listSkills())}
+                      >
+                        <RefreshCw size={13} /> 刷新
+                      </button>
+                      <button
+                        className="btn btn-accent"
+                        onClick={async () => {
+                          const next = await window.kyson.importSkill()
+                          setSkills(next)
+                          notify('已刷新自定义 Skill 列表')
+                        }}
+                      >
+                        <FolderOpen size={13} /> 导入 Skill
+                      </button>
+                    </div>
+                  </div>
+                  <p style={{ margin: '0 0 10px', color: 'var(--muted)', fontSize: 12 }}>
+                    启用的 Skill 会自动以精简清单注入首轮协议，模型命中任务时可按需调用{' '}
+                    <code>skill.read</code> 读取完整 <code>SKILL.md</code> 与配套模板；也可一键「附加到对话」直接发送。
+                  </p>
+                  {skills.length === 0 ? (
+                    <div style={{ color: 'var(--muted)' }}>
+                      未发现 SKILL.md，可将技能目录放入 <code>.agents/skills/</code> 或点击「导入 Skill」。
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
+                      {skills.map((s) => (
+                        <div key={s.id} className="skill-card">
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              <strong>{s.name}</strong>
+                              <span className={`badge ${s.enabled ? 'badge-ok' : ''}`}>
+                                {s.enabled ? '已启用' : '已禁用'}
+                              </span>
+                              <span className="badge">{s.source}</span>
+                            </div>
+                            <div className="toolbar-group">
+                              <button
+                                className="btn"
+                                onClick={async () => {
+                                  const res = await window.kyson.readSkill(s.name, 'SKILL.md')
+                                  setPreviewSkill({ name: s.name, content: res.content })
+                                }}
+                              >
+                                预览
+                              </button>
+                              <button
+                                className="btn"
+                                onClick={async () => {
+                                  const [att] = await window.kyson.inspectAttachments([s.skillFile])
+                                  if (att) {
+                                    mergeAttachments([att])
+                                    notify(`已将 ${s.name}/SKILL.md 附加到输入框`)
+                                  }
+                                }}
+                              >
+                                <Paperclip size={12} /> 附加到对话
+                              </button>
+                              <button
+                                className="btn"
+                                onClick={async () => setSkills(await window.kyson.toggleSkill(s.id))}
+                              >
+                                {s.enabled ? '禁用' : '启用'}
+                              </button>
+                            </div>
+                          </div>
+                          <div style={{ color: 'var(--text-secondary)', fontSize: 12, marginTop: 6 }}>
+                            {s.description || '无描述'}
+                          </div>
+                          <div style={{ color: 'var(--muted)', fontSize: 11, marginTop: 4, fontFamily: 'var(--mono)' }}>
+                            {s.skillDir}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {previewSkill && (
+                  <div className="card">
+                    <div className="card-title">
+                      <span>预览 · {previewSkill.name}/SKILL.md</span>
+                      <button className="btn" onClick={() => setPreviewSkill(null)}>
+                        <X size={13} /> 关闭
+                      </button>
+                    </div>
+                    <div className="code-view">{previewSkill.content}</div>
+                  </div>
+                )}
+              </>
+            )}
+
+            {rightTab === 'analytics' && (
+              <AnalyticsPane
+                contextWindow={snapshot.contextWindow}
+                expanded={analyticsExpanded}
+                onToggleExpand={() => setAnalyticsExpanded((v) => !v)}
+                onOpenHandover={() => void handleGenerateHandover()}
+                onNotify={notify}
+                refreshSignal={analyticsTick}
+              />
+            )}
 
             {rightTab === 'mcp' && (
               <>
@@ -832,10 +1238,43 @@ export const App: React.FC = () => {
             )}
 
             {rightTab === 'settings' && (
-              <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <div className="card-title">
-                  <span>Kyson Agent 核心配置</span>
+              <>
+                <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div className="card-title">
+                    <span>外观与光学主题（四象限配色）</span>
+                    <span className="badge">{activePaletteInfo.name}</span>
+                  </div>
+                  <div className="palette-grid">
+                    {PALETTE_OPTIONS.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={`palette-card ${activePalette === p.id ? 'active' : ''}`}
+                        onClick={() => void patchConfig({ themePalette: p.id })}
+                      >
+                        <span
+                          style={{
+                            width: 26,
+                            height: 26,
+                            borderRadius: 8,
+                            border: '1px solid var(--border-strong)',
+                            background: `linear-gradient(135deg, ${p.bg} 50%, ${p.accent} 50%)`,
+                            flexShrink: 0
+                          }}
+                        />
+                        <div>
+                          <div style={{ fontWeight: 600, fontSize: 12.5 }}>{p.name}</div>
+                          <div style={{ color: 'var(--muted)', fontSize: 11 }}>{p.desc}</div>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
                 </div>
+
+                <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div className="card-title">
+                    <span>Kyson Agent 核心配置</span>
+                  </div>
                 <label>
                   OpenAI 兼容 API Base URL
                   <input
@@ -908,7 +1347,30 @@ export const App: React.FC = () => {
                     }
                   />
                 </label>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4 }}>
+                  <input
+                    type="checkbox"
+                    checked={config.analyticsEstimateFallback !== false}
+                    onChange={(e) =>
+                      void patchConfig({ analyticsEstimateFallback: e.target.checked })
+                    }
+                  />
+                  服务商未返回用量时启用可见文本启发式估算（标记为 estimated，不含隐藏上下文）
+                </label>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 6 }}>
+                  <button
+                    className="btn btn-danger"
+                    onClick={async () => {
+                      await window.kyson.analyticsClear()
+                      setAnalyticsTick((t) => t + 1)
+                      notify('已清空本地真实统计记录')
+                    }}
+                  >
+                    清空本地统计记录
+                  </button>
+                </div>
               </div>
+              </>
             )}
           </div>
         </section>

@@ -1,9 +1,19 @@
 import { randomUUID } from 'crypto'
+import { existsSync, readFileSync } from 'fs'
 import { EventEmitter } from 'events'
+import { basename } from 'path'
+import type {
+  AttemptStatus,
+  ContextWindowMetrics,
+  UsageProtocolFormat
+} from '../../shared/analyticsTypes'
 import type {
   AppConfig,
   ApprovalRequest,
+  ChatAttachment,
   ChatMessage,
+  ModelImagePart,
+  ModelMessage,
   ParsedToolCall,
   RollbackReport,
   RunStatus,
@@ -19,12 +29,27 @@ import {
   formatToolFeedback,
   parseModelOutput
 } from '../../shared/xmlProtocol'
+import { collectTerminal } from '../analytics/collector'
+import type { UsageRepository } from '../analytics/repository'
+import {
+  contextPercent,
+  countUnifiedDiffLines,
+  createHeuristicVisibleCounter
+} from '../analytics/usage'
 import type { McpHost } from '../mcp/mcpHost'
 import { PermissionGate } from '../security/permissionGate'
+import type { SkillManager } from '../skills/skillManager'
 import type { SqliteStore } from '../store/sqliteStore'
 import type { CommandRunner } from '../terminal/commandRunner'
 import type { StagedFileChange, WorkspaceManager } from '../workspace/workspaceManager'
 import type { ProviderAdapter } from '../providers/provider'
+
+interface PendingImage {
+  absPath: string
+  mimeType: string
+  dataUrl: string
+  label: string
+}
 
 interface PendingBundle {
   runId: string
@@ -34,6 +59,7 @@ interface PendingBundle {
   approvals: Map<string, ApprovalRequest>
   decisions: Map<string, 'approved' | 'rejected'>
   executedResults: ToolExecutionResult[]
+  pendingImages: PendingImage[]
 }
 
 export class AgentRuntime extends EventEmitter {
@@ -44,6 +70,8 @@ export class AgentRuntime extends EventEmitter {
   private gate = new PermissionGate()
   private providers = new Map<string, ProviderAdapter>()
   private getConfig: () => AppConfig
+  private analytics?: UsageRepository
+  private skillManager?: SkillManager
 
   private status: RunStatus = 'IDLE'
   private runId: string | null = null
@@ -54,13 +82,24 @@ export class AgentRuntime extends EventEmitter {
   private consecutiveErrors = 0
   private timeline: TimelineEntry[] = []
   private messages: ChatMessage[] = []
-  private conversationHistory: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = []
+  private conversationHistory: ModelMessage[] = []
   private abortController: AbortController | null = null
   private pendingBundle: PendingBundle | null = null
   private lastBootstrapPrompt = ''
   private lastFeedbackPrompt = ''
   private errorMessage: string | undefined
-  private onSendWebMessage?: (text: string) => Promise<{ sent: boolean; reason?: string }>
+  private lastContextWindow: ContextWindowMetrics = {
+    usedTokens: null,
+    capacityTokens: null,
+    percent: null,
+    source: 'unknown',
+    model: '',
+    note: '尚无模型请求'
+  }
+  private onSendWebMessage?: (
+    text: string,
+    attachmentPaths?: string[]
+  ) => Promise<{ sent: boolean; attachedCount?: number; reason?: string }>
 
   constructor(params: {
     store: SqliteStore
@@ -68,7 +107,12 @@ export class AgentRuntime extends EventEmitter {
     mcpHost: McpHost
     commandRunner: CommandRunner
     getConfig: () => AppConfig
-    onSendWebMessage?: (text: string) => Promise<{ sent: boolean; reason?: string }>
+    analytics?: UsageRepository
+    skillManager?: SkillManager
+    onSendWebMessage?: (
+      text: string,
+      attachmentPaths?: string[]
+    ) => Promise<{ sent: boolean; attachedCount?: number; reason?: string }>
   }) {
     super()
     this.store = params.store
@@ -76,7 +120,13 @@ export class AgentRuntime extends EventEmitter {
     this.mcpHost = params.mcpHost
     this.commandRunner = params.commandRunner
     this.getConfig = params.getConfig
+    this.analytics = params.analytics
+    this.skillManager = params.skillManager
     this.onSendWebMessage = params.onSendWebMessage
+  }
+
+  private workspaceId(): string {
+    return basename(this.workspace.getRoot()) || this.workspace.getRoot()
   }
 
   registerProvider(adapter: ProviderAdapter): void {
@@ -88,10 +138,19 @@ export class AgentRuntime extends EventEmitter {
   }
 
   getBootstrapPrompt(checkpointSummary?: string): string {
+    const cfg = this.getConfig()
+    const enabledSkills = this.skillManager
+      ? this.skillManager.getEnabledSkills(
+          this.workspace.getRoot(),
+          cfg.customSkillDirs || [],
+          cfg.disabledSkillIds || []
+        )
+      : []
     const prompt = compileBootstrapPrompt(
       this.getAllToolSchemas(),
       this.workspace.getRoot(),
-      checkpointSummary
+      checkpointSummary,
+      enabledSkills
     )
     this.lastBootstrapPrompt = prompt
     return prompt
@@ -117,6 +176,7 @@ export class AgentRuntime extends EventEmitter {
       lastBootstrapPrompt: this.lastBootstrapPrompt,
       lastFeedbackPrompt: this.lastFeedbackPrompt,
       canRollback,
+      contextWindow: { ...this.lastContextWindow },
       errorMessage: this.errorMessage
     }
   }
@@ -155,43 +215,115 @@ export class AgentRuntime extends EventEmitter {
     this.emitSnapshot()
   }
 
-  async startTask(goal: string, checkpointSummary?: string): Promise<RuntimeSnapshot> {
+  async startTask(
+    goal: string,
+    checkpointSummary?: string,
+    attachments: ChatAttachment[] = []
+  ): Promise<RuntimeSnapshot> {
     const trimmedGoal = goal.trim()
-    if (!trimmedGoal) {
-      throw new Error('请输入任务目标')
+    if (!trimmedGoal && attachments.length === 0) {
+      throw new Error('请输入任务目标或添加附件')
     }
+    const effectiveGoal = trimmedGoal || `请查看我附加的 ${attachments.length} 个文件并开始处理`
     this.cancelRun()
 
     this.runId = `run_${Date.now()}_${randomUUID().slice(0, 6)}`
     this.turn = 0
     this.seq = 0
     this.consecutiveErrors = 0
-    this.goal = trimmedGoal
+    this.goal = effectiveGoal
     this.streamingText = ''
     this.timeline = []
     this.messages = []
     this.pendingBundle = null
     this.errorMessage = undefined
+    this.lastContextWindow = {
+      usedTokens: null,
+      capacityTokens: null,
+      percent: null,
+      source: 'unknown',
+      model: '',
+      note: '等待本轮模型请求'
+    }
+    this.analytics?.upsertSessionMeta(this.runId, effectiveGoal, this.workspaceId())
+
+    // Build attachment payload for both API multimodal messages and Web Relay upload
+    const attachmentBlocks: string[] = []
+    const modelImages: ModelImagePart[] = []
+    const webAttachmentPaths: string[] = []
+    for (const att of attachments) {
+      if (att.kind === 'image') {
+        let dataUrl = att.previewDataUrl
+        if (!dataUrl && existsSync(att.absPath)) {
+          const b64 = readFileSync(att.absPath).toString('base64')
+          dataUrl = `data:${att.mimeType};base64,${b64}`
+        }
+        if (dataUrl) {
+          modelImages.push({ mimeType: att.mimeType, dataUrl, label: att.relPath || att.name })
+        }
+        webAttachmentPaths.push(att.absPath)
+        attachmentBlocks.push(
+          `- [IMAGE] ${att.name} (${att.size}B, path: ${att.relPath || att.absPath}) — 已作为图片附件附上，请直接查看。`
+        )
+      } else if (att.kind === 'skill' || att.kind === 'text') {
+        let snippet = ''
+        if (existsSync(att.absPath)) {
+          try {
+            const raw = readFileSync(att.absPath, 'utf8')
+            snippet =
+              raw.length > 40000
+                ? `${raw.slice(0, 40000)}\n... [附件已截断，共 ${raw.length} 字符]`
+                : raw
+          } catch {
+            snippet = ''
+          }
+        }
+        const skillHint = att.skillDir ? ` skill_dir="${att.skillDir}"` : ''
+        attachmentBlocks.push(
+          `<kyson_attachment kind="${att.kind}" name="${att.name}" path="${att.relPath || att.absPath}"${skillHint}>\n${snippet}\n</kyson_attachment>`
+        )
+        webAttachmentPaths.push(att.absPath)
+      } else {
+        webAttachmentPaths.push(att.absPath)
+        attachmentBlocks.push(
+          `- [FILE] ${att.name} (${att.size}B, mime: ${att.mimeType}, path: ${att.relPath || att.absPath})`
+        )
+      }
+    }
+
+    const userContent =
+      attachmentBlocks.length > 0
+        ? `${effectiveGoal}\n\n【用户附加文件 (${attachments.length})】\n${attachmentBlocks.join('\n\n')}`
+        : effectiveGoal
 
     const systemPrompt = this.getBootstrapPrompt(checkpointSummary)
     this.conversationHistory = [
       { role: 'system', content: systemPrompt },
-      { role: 'user', content: trimmedGoal }
+      {
+        role: 'user',
+        content: userContent,
+        images: modelImages.length > 0 ? modelImages : undefined
+      }
     ]
 
     this.messages.push({
       id: randomUUID(),
       role: 'user',
-      content: trimmedGoal,
+      content: effectiveGoal,
+      attachments: attachments.length > 0 ? attachments : undefined,
       timestamp: new Date().toISOString()
     })
 
     this.setStatus('MODEL_STREAM')
-    this.pushTimeline('user', '启动新任务', trimmedGoal)
+    this.pushTimeline(
+      'user',
+      attachments.length > 0 ? `启动新任务（含 ${attachments.length} 个附件）` : '启动新任务',
+      effectiveGoal
+    )
 
     const cfg = this.getConfig()
     if (cfg.provider === 'web-relay') {
-      const combined = `${systemPrompt}\n\n【用户任务】\n${trimmedGoal}`
+      const combined = `${systemPrompt}\n\n【用户任务】\n${userContent}`
       this.lastBootstrapPrompt = combined
       this.setStatus('PAUSED')
       this.pushTimeline(
@@ -200,10 +332,11 @@ export class AgentRuntime extends EventEmitter {
         '已生成首轮协议与任务提示，请在左侧网页发送后等待自动捕获，或手动粘入模型回复。'
       )
       if (cfg.relayAutoBridge && this.onSendWebMessage) {
-        const res = await this.onSendWebMessage(combined)
+        const res = await this.onSendWebMessage(combined, webAttachmentPaths)
         if (res.sent) {
           this.setStatus('MODEL_STREAM')
-          this.pushTimeline('info', '已自动发送至网页中转站', '等待网页端模型流式回复...')
+          const attNote = res.attachedCount ? `（已自动上传 ${res.attachedCount} 个附件）` : ''
+          this.pushTimeline('info', `已自动发送至网页中转站${attNote}`, '等待网页端模型流式回复...')
         } else {
           this.pushTimeline('info', '未能自动填入网页输入框', res.reason || '请手动复制发送')
         }
@@ -215,7 +348,14 @@ export class AgentRuntime extends EventEmitter {
     return this.getSnapshot()
   }
 
-  async submitManualModelReply(rawReply: string): Promise<RuntimeSnapshot> {
+  async submitManualModelReply(
+    rawReply: string,
+    usageMeta?: {
+      rawUsage?: Record<string, unknown>
+      usageFormat?: UsageProtocolFormat
+      model?: string
+    }
+  ): Promise<RuntimeSnapshot> {
     const text = rawReply.trim()
     if (!text) return this.getSnapshot()
     if (!this.runId) {
@@ -229,6 +369,48 @@ export class AgentRuntime extends EventEmitter {
     }
     this.turn += 1
     this.streamingText = ''
+
+    const now = Date.now()
+    const cfg = this.getConfig()
+    this.analytics?.upsertSessionMeta(this.runId, this.goal, this.workspaceId(), now)
+    if (this.analytics) {
+      const lastInputMsg = this.lastFeedbackPrompt || this.lastBootstrapPrompt || null
+      const { usage } = collectTerminal(
+        this.analytics,
+        {
+          request_id: `web_${this.runId}_${this.turn}_${randomUUID().slice(0, 6)}`,
+          session_id: this.runId,
+          workspace_id: this.workspaceId(),
+          task_id: this.runId,
+          provider: 'web-relay',
+          model: usageMeta?.model || 'web-relay',
+          started_ms: now,
+          ended_ms: now,
+          status: 'completed',
+          revision: 0
+        },
+        {
+          format: usageMeta?.usageFormat ?? null,
+          finalUsage: usageMeta?.rawUsage ?? null,
+          visibleInput: lastInputMsg,
+          visibleOutput: text,
+          tokenizer: cfg.analyticsEstimateFallback !== false ? createHeuristicVisibleCounter() : null
+        }
+      )
+      const used = usage.input ?? usage.total
+      this.lastContextWindow = {
+        usedTokens: used,
+        capacityTokens: null,
+        percent: null,
+        source: usage.source,
+        model: usageMeta?.model || 'web-relay',
+        note:
+          usage.source === 'unknown'
+            ? '网页中转站未返回可用用量与容量元数据'
+            : '网页中转站单次上下文占用（容量上限未知）'
+      }
+    }
+
     await this.handleModelReply(text)
     return this.getSnapshot()
   }
@@ -254,6 +436,15 @@ export class AgentRuntime extends EventEmitter {
     this.abortController = new AbortController()
     let assembled = ''
 
+    const requestId = `req_${this.runId}_${this.turn}_${randomUUID().slice(0, 6)}`
+    const startedMs = Date.now()
+    const visibleInput = this.conversationHistory.map((m) => `${m.role}: ${m.content}`).join('\n')
+    const capabilities = adapter.capabilities()
+    let attemptStatus: AttemptStatus = 'completed'
+    let usageFormat: UsageProtocolFormat | null = null
+    let finalUsage: Record<string, unknown> | null = null
+    let modelName = cfg.provider === 'openai-api' ? cfg.apiModel || 'openai-api' : cfg.provider
+
     try {
       const stream = adapter.stream(
         {
@@ -269,12 +460,20 @@ export class AgentRuntime extends EventEmitter {
       )
 
       for await (const ev of stream) {
-        if (this.status === 'CANCELLED') return
+        if (this.status === 'CANCELLED') {
+          attemptStatus = 'cancelled'
+          break
+        }
         if (ev.type === 'text.delta') {
           assembled += ev.delta
           this.streamingText = assembled
           this.emitSnapshot()
+        } else if (ev.type === 'usage') {
+          usageFormat = ev.format
+          finalUsage = ev.rawUsage
+          if (ev.model) modelName = ev.model
         } else if (ev.type === 'error') {
+          attemptStatus = 'failed'
           this.setStatus('FAILED', ev.message)
           this.pushTimeline('error', '模型请求出错', ev.message)
           return
@@ -283,13 +482,61 @@ export class AgentRuntime extends EventEmitter {
         }
       }
     } catch (err) {
-      if (this.status === 'CANCELLED') return
-      const msg = err instanceof Error ? err.message : String(err)
-      this.setStatus('FAILED', msg)
-      this.pushTimeline('error', '模型流中断', msg)
-      return
+      if (this.status === 'CANCELLED') {
+        attemptStatus = 'cancelled'
+      } else {
+        attemptStatus = 'failed'
+        const msg = err instanceof Error ? err.message : String(err)
+        this.setStatus('FAILED', msg)
+        this.pushTimeline('error', '模型流中断', msg)
+        return
+      }
+    } finally {
+      if (this.analytics && this.runId) {
+        const endedMs = Math.max(startedMs, Date.now())
+        this.analytics.upsertSessionMeta(this.runId, this.goal, this.workspaceId(), endedMs)
+        const { usage } = collectTerminal(
+          this.analytics,
+          {
+            request_id: requestId,
+            session_id: this.runId,
+            workspace_id: this.workspaceId(),
+            task_id: this.runId,
+            provider: cfg.provider,
+            model: modelName,
+            started_ms: startedMs,
+            ended_ms: endedMs,
+            status: attemptStatus,
+            revision: 0
+          },
+          {
+            format: usageFormat,
+            finalUsage,
+            visibleInput,
+            visibleOutput: assembled,
+            tokenizer:
+              cfg.analyticsEstimateFallback !== false ? createHeuristicVisibleCounter() : null
+          }
+        )
+        const used = usage.input ?? usage.total
+        const capacity = capabilities.maxContext > 0 ? capabilities.maxContext : null
+        this.lastContextWindow = {
+          usedTokens: used,
+          capacityTokens: capacity,
+          percent: contextPercent(used, capacity),
+          source: usage.source,
+          model: modelName,
+          note:
+            usage.source === 'reported'
+              ? '单次请求真实上下文占比（非历史累计）'
+              : usage.source === 'estimated'
+                ? '单次请求可见文本估算占比（不含隐藏系统提示）'
+                : '当前模型未提供可用上下文用量'
+        }
+      }
     }
 
+    if (this.status === 'CANCELLED') return
     this.streamingText = ''
     await this.handleModelReply(assembled)
   }
@@ -332,7 +579,8 @@ export class AgentRuntime extends EventEmitter {
       stagedByCallId: new Map(),
       approvals: new Map(),
       decisions: new Map(),
-      executedResults: []
+      executedResults: [],
+      pendingImages: []
     }
     this.pendingBundle = bundle
 
@@ -543,6 +791,45 @@ export class AgentRuntime extends EventEmitter {
           output: `FILE: ${r.relPath} | sha256: ${r.sha256} | lines: ${r.offset + 1}-${r.offset + r.returnedLines}/${r.totalLines}\n${r.numberedContent}`,
           durationMs: Date.now() - started
         }
+      } else if (call.name === 'workspace.read_image') {
+        const img = this.workspace.readImage(String(call.args.path || ''))
+        bundle.pendingImages.push({
+          absPath: img.absPath,
+          mimeType: img.mimeType,
+          dataUrl: img.dataUrl,
+          label: img.relPath
+        })
+        result = {
+          callId: call.id,
+          toolName: call.name,
+          success: true,
+          summary: `已加载图片附件 ${img.relPath} (${img.size}B)`,
+          output: `图片 ${img.relPath} (${img.mimeType}, ${img.size} bytes) 已作为本轮消息附件传给你，请直接用视觉能力查看。`,
+          durationMs: Date.now() - started
+        }
+      } else if (call.name === 'skill.read') {
+        if (!this.skillManager) {
+          throw new Error('SkillManager 未初始化')
+        }
+        const cfg = this.getConfig()
+        // Refresh discovery so newly added skills are visible
+        this.skillManager.discover(
+          this.workspace.getRoot(),
+          cfg.customSkillDirs || [],
+          cfg.disabledSkillIds || []
+        )
+        const s = this.skillManager.readSkillFile(
+          String(call.args.name || ''),
+          String(call.args.file || 'SKILL.md')
+        )
+        result = {
+          callId: call.id,
+          toolName: call.name,
+          success: true,
+          summary: `读取 Skill ${s.skill.name}/${s.relFile}`,
+          output: `SKILL: ${s.skill.name} | skill_dir: ${s.skill.skillDir} | file: ${s.relFile}\n\n${s.content}`,
+          durationMs: Date.now() - started
+        }
       } else if (call.name === 'workspace.search') {
         const s = await this.workspace.searchFiles(
           String(call.args.query || ''),
@@ -564,6 +851,17 @@ export class AgentRuntime extends EventEmitter {
           throw new Error('内部错误：缺少待落盘的 staged 变更')
         }
         const applied = this.workspace.applyStagedChange(bundle.runId, staged, this.store)
+        const diffLines = countUnifiedDiffLines(staged.unifiedDiff)
+        this.analytics?.recordActivity({
+          event_id: `${bundle.runId}:${call.id}:file`,
+          session_id: bundle.runId,
+          workspace_id: this.workspaceId(),
+          task_id: bundle.runId,
+          happened_ms: Date.now(),
+          kind: 'file_changed',
+          added: diffLines.added,
+          removed: diffLines.removed
+        })
         result = {
           callId: call.id,
           toolName: call.name,
@@ -626,6 +924,16 @@ export class AgentRuntime extends EventEmitter {
     }
 
     this.store.completeToolCall(bundle.runId, call.id, result.success, JSON.stringify(result))
+    this.analytics?.recordActivity({
+      event_id: `${bundle.runId}:${call.id}:tool`,
+      session_id: bundle.runId,
+      workspace_id: this.workspaceId(),
+      task_id: bundle.runId,
+      happened_ms: Date.now(),
+      kind: 'tool_completed',
+      added: 0,
+      removed: 0
+    })
     this.pushTimeline(
       result.success ? 'tool' : 'error',
       `${call.name} -> ${result.success ? '成功' : '失败'}`,
@@ -648,7 +956,17 @@ export class AgentRuntime extends EventEmitter {
 
     const feedback = formatToolFeedback(bundle.runId, bundle.turn, bundle.executedResults)
     this.lastFeedbackPrompt = feedback
-    this.conversationHistory.push({ role: 'user', content: feedback })
+    const imageParts: ModelImagePart[] = bundle.pendingImages.map((img) => ({
+      mimeType: img.mimeType,
+      dataUrl: img.dataUrl,
+      label: img.label
+    }))
+    const imagePaths = bundle.pendingImages.map((img) => img.absPath)
+    this.conversationHistory.push({
+      role: 'user',
+      content: feedback,
+      images: imageParts.length > 0 ? imageParts : undefined
+    })
     this.messages.push({
       id: randomUUID(),
       role: 'tool',
@@ -670,10 +988,11 @@ export class AgentRuntime extends EventEmitter {
     if (cfg.provider === 'web-relay') {
       this.setStatus('PAUSED')
       if (cfg.relayAutoBridge && this.onSendWebMessage) {
-        const res = await this.onSendWebMessage(feedback)
+        const res = await this.onSendWebMessage(feedback, imagePaths)
         if (res.sent) {
           this.setStatus('MODEL_STREAM')
-          this.pushTimeline('info', '已将工具结果回传网页端', '等待网页模型下一轮回复...')
+          const attNote = res.attachedCount ? `（已附带 ${res.attachedCount} 张图片）` : ''
+          this.pushTimeline('info', `已将工具结果回传网页端${attNote}`, '等待网页模型下一轮回复...')
         } else {
           this.pushTimeline('info', '等待手动复制结果回网页', res.reason || '请点击复制反馈结果')
         }

@@ -16,6 +16,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'pat
 import { createTwoFilesPatch } from 'diff'
 import type { RollbackReport, SearchReplaceBlock, WorkspaceEntry } from '../../shared/types'
 import { applySearchReplaceBlocks } from '../../shared/xmlProtocol'
+import { getImageMimeType } from '../skills/skillManager'
 import type { SqliteStore } from '../store/sqliteStore'
 
 const SKIP_DIRS = new Set([
@@ -226,6 +227,37 @@ export class WorkspaceManager {
       returnedLines: slice.length,
       content: slice.join('\n'),
       numberedContent: numbered
+    }
+  }
+
+  readImage(inputPath: string): {
+    relPath: string
+    absPath: string
+    mimeType: string
+    size: number
+    dataUrl: string
+  } {
+    const { absPath, relPath } = this.resolveSafePath(inputPath, { allowRoot: false })
+    if (isSensitivePath(relPath)) {
+      throw new Error(`拒绝读取敏感路径文件: ${relPath}`)
+    }
+    if (!existsSync(absPath) || !statSync(absPath).isFile()) {
+      throw new Error(`图片文件不存在: ${relPath}`)
+    }
+    const mimeType = getImageMimeType(absPath)
+    if (!mimeType) {
+      throw new Error(`不支持的图片格式（支持 PNG/JPG/WEBP/GIF）: ${relPath}`)
+    }
+    const buf = readFileSync(absPath)
+    if (buf.length > 15 * 1024 * 1024) {
+      throw new Error(`图片超过 15MB 限制: ${relPath} (${buf.length} bytes)`)
+    }
+    return {
+      relPath,
+      absPath,
+      mimeType,
+      size: buf.length,
+      dataUrl: `data:${mimeType};base64,${buf.toString('base64')}`
     }
   }
 

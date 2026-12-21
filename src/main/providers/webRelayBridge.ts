@@ -1,6 +1,16 @@
+import { existsSync } from 'fs'
 import { EventEmitter } from 'events'
 import type { WebContentsView } from 'electron'
+import type { UsageProtocolFormat } from '../../shared/analyticsTypes'
 import type { WebRelayStatus } from '../../shared/types'
+import { mergeSnapshot } from '../analytics/usage'
+
+export interface CapturedReplyPayload {
+  text: string
+  rawUsage?: Record<string, unknown>
+  usageFormat?: UsageProtocolFormat
+  model?: string
+}
 
 export class WebRelayBridge extends EventEmitter {
   private view: WebContentsView | null = null
@@ -120,13 +130,13 @@ export class WebRelayBridge extends EventEmitter {
       const raw = res.base64Encoded
         ? Buffer.from(res.body || '', 'base64').toString('utf8')
         : res.body || ''
-      const extracted = this.extractAssistantText(raw)
-      if (extracted) {
+      const payload = this.extractAssistantPayload(raw)
+      if (payload) {
         this.status.streamState = 'captured'
-        this.status.lastCapturedLength = extracted.length
+        this.status.lastCapturedLength = payload.text.length
         this.status.lastError = undefined
         this.emitStatus()
-        this.emit('captured-reply', extracted)
+        this.emit('captured-reply', payload)
       }
     } catch {
       // Response body may be evicted if stream was aborted
@@ -134,12 +144,44 @@ export class WebRelayBridge extends EventEmitter {
   }
 
   extractAssistantText(rawBody: string): string | null {
+    return this.extractAssistantPayload(rawBody)?.text ?? null
+  }
+
+  extractAssistantPayload(rawBody: string): CapturedReplyPayload | null {
     const trimmed = rawBody.trim()
     if (!trimmed) return null
 
     // If raw text directly contains our XML tags and isn't SSE-wrapped
     if (!trimmed.startsWith('data:') && !trimmed.startsWith('{')) {
-      return trimmed.includes('<kyson_tool_call') || trimmed.includes('<kyson_done') ? trimmed : null
+      return trimmed.includes('<kyson_tool_call') || trimmed.includes('<kyson_done')
+        ? { text: trimmed }
+        : null
+    }
+
+    let mergedUsage: Record<string, unknown> = {}
+    let usageFormat: UsageProtocolFormat | undefined
+    let model: string | undefined
+
+    const captureUsageObj = (obj: Record<string, unknown>): void => {
+      if (typeof obj.model === 'string' && obj.model) {
+        model = obj.model
+      }
+      const usageObj = obj.usage as Record<string, unknown> | undefined
+      if (usageObj && typeof usageObj === 'object') {
+        mergedUsage = mergeSnapshot(mergedUsage, usageObj)
+        if ('prompt_tokens' in mergedUsage || 'completion_tokens' in mergedUsage) {
+          usageFormat = 'openai-chat'
+        } else if ('cache_read_input_tokens' in mergedUsage || 'cache_creation_input_tokens' in mergedUsage) {
+          usageFormat = 'anthropic-messages'
+        } else if ('input_tokens' in mergedUsage || 'output_tokens' in mergedUsage) {
+          usageFormat = 'openai-responses'
+        }
+      }
+      const geminiUsage = obj.usageMetadata as Record<string, unknown> | undefined
+      if (geminiUsage && typeof geminiUsage === 'object') {
+        mergedUsage = mergeSnapshot(mergedUsage, geminiUsage)
+        usageFormat = 'gemini-generate'
+      }
     }
 
     // Parse SSE lines (OpenAI chat/completions & ChatGPT web backend formats)
@@ -153,6 +195,7 @@ export class WebRelayBridge extends EventEmitter {
         if (!payload || payload === '[DONE]') continue
         try {
           const obj = JSON.parse(payload) as Record<string, unknown>
+          captureUsageObj(obj)
           // OpenAI delta format
           const choices = obj.choices as Array<{ delta?: { content?: string }; message?: { content?: string } }> | undefined
           if (choices?.[0]?.delta?.content) {
@@ -174,19 +217,43 @@ export class WebRelayBridge extends EventEmitter {
         }
       }
       const result = (deltaAcc || latestSnapshot).trim()
-      return result || null
+      if (!result) return null
+      return {
+        text: result,
+        rawUsage: Object.keys(mergedUsage).length > 0 ? mergedUsage : undefined,
+        usageFormat,
+        model
+      }
     }
 
     // Single JSON payload
     try {
-      const obj = JSON.parse(trimmed) as {
+      const obj = JSON.parse(trimmed) as Record<string, unknown> & {
         choices?: Array<{ message?: { content?: string } }>
         message?: { content?: { parts?: unknown[] } }
       }
+      captureUsageObj(obj)
       const c = obj.choices?.[0]?.message?.content
-      if (c) return c
+      if (c) {
+        return {
+          text: c,
+          rawUsage: Object.keys(mergedUsage).length > 0 ? mergedUsage : undefined,
+          usageFormat,
+          model
+        }
+      }
       const parts = obj.message?.content?.parts
-      if (Array.isArray(parts)) return parts.filter((p) => typeof p === 'string').join('\n')
+      if (Array.isArray(parts)) {
+        const joined = parts.filter((p) => typeof p === 'string').join('\n')
+        if (joined) {
+          return {
+            text: joined,
+            rawUsage: Object.keys(mergedUsage).length > 0 ? mergedUsage : undefined,
+            usageFormat,
+            model
+          }
+        }
+      }
     } catch {
       // ignore
     }
@@ -206,8 +273,96 @@ export class WebRelayBridge extends EventEmitter {
     this.view?.webContents.reload()
   }
 
-  async sendMessageToPage(text: string): Promise<{ sent: boolean; reason?: string }> {
+  async attachFilesToPage(
+    filePaths: string[]
+  ): Promise<{ attached: boolean; count: number; reason?: string }> {
+    if (!this.view) return { attached: false, count: 0, reason: 'WebContentsView 未初始化' }
+    const validPaths = filePaths.filter((p) => p && existsSync(p))
+    if (validPaths.length === 0) return { attached: true, count: 0 }
+
+    const dbg = this.view.webContents.debugger
+    if (!dbg.isAttached()) {
+      this.attachDebugger()
+    }
+    if (!dbg.isAttached()) {
+      return { attached: false, count: 0, reason: 'CDP 调试器未附加，请手动拖入附件到网页' }
+    }
+
+    try {
+      await dbg.sendCommand('DOM.enable')
+      const doc = (await dbg.sendCommand('DOM.getDocument', {
+        depth: -1,
+        pierce: true
+      })) as { root: { nodeId: number } }
+
+      let found = (await dbg.sendCommand('DOM.querySelectorAll', {
+        nodeId: doc.root.nodeId,
+        selector: 'input[type="file"]'
+      })) as { nodeIds?: number[] }
+
+      // Some web UIs only mount <input type="file"> lazily after clicking the attach button
+      if (!found.nodeIds || found.nodeIds.length === 0) {
+        await this.view.webContents
+          .executeJavaScript(
+            `(() => {
+              const btn = Array.from(document.querySelectorAll('button[aria-label*="Attach"], button[aria-label*="Upload"], button[aria-label*="上传"], button[aria-label*="附件"], button[data-testid*="attach"]')).find(b => b.offsetParent !== null);
+              if (btn) btn.click();
+            })()`,
+            true
+          )
+          .catch(() => {})
+        await new Promise((r) => setTimeout(r, 250))
+        const doc2 = (await dbg.sendCommand('DOM.getDocument', {
+          depth: -1,
+          pierce: true
+        })) as { root: { nodeId: number } }
+        found = (await dbg.sendCommand('DOM.querySelectorAll', {
+          nodeId: doc2.root.nodeId,
+          selector: 'input[type="file"]'
+        })) as { nodeIds?: number[] }
+      }
+
+      const nodeIds = found.nodeIds || []
+      if (nodeIds.length === 0) {
+        return {
+          attached: false,
+          count: 0,
+          reason: '网页中未检测到文件上传控件 (<input type="file">)，请手动拖入附件'
+        }
+      }
+
+      // Prefer the last file input (often the composer input if there are avatar/settings inputs earlier)
+      const targetNodeId = nodeIds[nodeIds.length - 1]
+      await dbg.sendCommand('DOM.setFileInputFiles', {
+        nodeId: targetNodeId,
+        files: validPaths
+      })
+      await new Promise((r) => setTimeout(r, 650))
+      return { attached: true, count: validPaths.length }
+    } catch (err) {
+      return {
+        attached: false,
+        count: 0,
+        reason: err instanceof Error ? err.message : String(err)
+      }
+    }
+  }
+
+  async sendMessageToPage(
+    text: string,
+    attachmentPaths?: string[]
+  ): Promise<{ sent: boolean; attachedCount?: number; reason?: string }> {
     if (!this.view) return { sent: false, reason: 'WebContentsView 未初始化' }
+    let attachedCount = 0
+    if (attachmentPaths && attachmentPaths.length > 0) {
+      const attRes = await this.attachFilesToPage(attachmentPaths)
+      if (attRes.attached) {
+        attachedCount = attRes.count
+      } else {
+        this.status.lastError = attRes.reason
+        this.emitStatus()
+      }
+    }
     const serialized = JSON.stringify(text)
     const script = `(() => {
       const text = ${serialized};
@@ -254,7 +409,7 @@ export class WebRelayBridge extends EventEmitter {
         sent: boolean
         reason?: string
       }
-      return res
+      return { ...res, attachedCount }
     } catch (err) {
       return {
         sent: false,
